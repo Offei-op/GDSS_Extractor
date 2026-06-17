@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>GDSS Phone Capture</title>
+    <link rel="stylesheet" href="/phone.css" />
+  </head>
+  <body>
+    <main class="phone-shell">
+      <header>
+        <div class="mark">G</div>
+        <div>
+          <h1>Phone Capture</h1>
+          <p>Capture one product, then send it to the desktop queue.</p>
+        </div>
+      </header>
+
+      <section class="capture-card">
+        <label class="camera-button">
+          Take Product Photo
+          <input id="cameraInput" type="file" accept="image/*" capture="environment" hidden />
+        </label>
+        <label class="camera-button secondary">
+          Add Existing Image
+          <input id="galleryInput" type="file" accept="image/*" multiple hidden />
+        </label>
+      </section>
+
+      <section class="preview-card">
+        <div class="preview-head">
+          <strong id="imageCount">0 images</strong>
+          <button id="clearButton">Clear</button>
+        </div>
+        <div id="previewGrid" class="preview-grid"></div>
+      </section>
+
+      <button id="sendButton" class="send-button" disabled>Send Product to System</button>
+      <p id="statusText" class="status"></p>
+    </main>
+    <script src="/phone.js"></script>
+  </body>
+</html>

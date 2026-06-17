@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+*.log
+.env
+config.json
+imdb.sqlite3
+local_setup.log
+models/*.gguf
+downloads/*
+!downloads/.gitkeep

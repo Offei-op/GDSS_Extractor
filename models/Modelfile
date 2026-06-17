@@ -1,0 +1,9 @@
+FROM ./gemma-4-E4B-it-UD-Q4_K_XL.gguf
+
+PARAMETER temperature 0
+PARAMETER top_p 0.9
+PARAMETER num_ctx 4096
+
+SYSTEM """
+You are a helpful AI assistant. Answer clearly and practically.
+"""

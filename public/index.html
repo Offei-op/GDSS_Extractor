@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>GDSS Product Extractor</title>
+    <link rel="stylesheet" href="/app.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="sidebar">
+        <div class="brand">
+          <div class="brand-mark">G</div>
+          <div>
+            <h1>GDSS Extractor</h1>
+            <p>Upload images, extract fields, review, export</p>
+          </div>
+        </div>
+
+        <section class="panel phone-panel">
+          <h2>Phone Capture</h2>
+          <img id="phoneQr" class="phone-qr" src="/api/phone-qr" alt="QR code for phone capture page" />
+          <p class="settings-note">Scan to add one product at a time.</p>
+          <small id="phoneUrlText"></small>
+          <a id="phoneLink" class="sidebar-link" href="/phone" target="_blank">Open Phone Capture</a>
+          <button id="pullPhoneButton">Check Phone Queue</button>
+        </section>
+
+        <details class="panel disclosure" open>
+          <summary>Gemini Setup</summary>
+          <section class="api-key-compact" id="apiKeyBand">
+            <span id="apiKeyStatus">Not configured.</span>
+            <input id="geminiApiKey" type="password" placeholder="Paste Gemini API key" />
+            <button id="saveApiKeyButton">Save Key</button>
+          </section>
+        </details>
+
+        <details class="panel disclosure">
+          <summary>Image Settings</summary>
+          <label>
+            Images/product
+            <input id="imageLimit" type="number" min="1" max="8" value="2" />
+          </label>
+          <label>
+            Image selection
+            <select id="selectionMode">
+              <option value="spread">Spread</option>
+              <option value="first">First</option>
+              <option value="all" selected>All</option>
+            </select>
+          </label>
+          <label>
+            Output tokens
+            <input id="numPredict" type="number" min="64" max="512" value="256" />
+          </label>
+        </details>
+
+        <details class="panel disclosure" id="localSettings">
+          <summary>Local Settings</summary>
+          <section class="local-readiness" id="localReadiness">
+            <div class="readiness-head">
+              <strong id="localReadyTitle">Checking local pipeline...</strong>
+              <span id="localReadyBadge" class="badge warn">Checking</span>
+            </div>
+            <ul id="localCheckList"></ul>
+            <button id="installLocalButton">Install Local Pipeline</button>
+            <button id="refreshLocalButton">Refresh Status</button>
+            <pre id="localSetupLog" hidden></pre>
+          </section>
+          <label>
+            Ollama host
+            <input id="ollamaHost" value="http://localhost:11434" />
+          </label>
+          <label>
+            Parser model
+            <input id="localModel" value="mymodel" />
+          </label>
+          <label class="checkbox-label">
+            <input id="localResize" type="checkbox" checked />
+            Resize images before OCR
+          </label>
+          <label>
+            Resize max side
+            <input id="localResizeMaxSide" type="number" min="512" max="4096" value="1900" />
+          </label>
+        </details>
+
+        <details class="panel disclosure">
+          <summary>Export & Storage</summary>
+          <label>
+            Export folder
+            <input id="exportDir" value="C:\Users\Papa Offei\Documents\Codex\2026-06-09\look-in-my-gdss-hackathon-folder\outputs\gdss-extractor-app\downloads" />
+          </label>
+          <button id="saveDbButton" disabled>Save Results to IMDB</button>
+          <button id="clearDbButton" class="danger">Delete IMDB Records</button>
+        </details>
+      </aside>
+
+      <main class="workspace">
+        <header class="topbar">
+          <div>
+            <h2>Product Extraction</h2>
+            <p id="summaryText">Step 1: add product images.</p>
+          </div>
+          <div class="actions">
+            <button id="startButton" class="primary" disabled>Run</button>
+            <button id="exportButton" disabled>Export CSV</button>
+          </div>
+        </header>
+        <div class="export-message" id="exportMessage" hidden></div>
+
+        <section class="method-band" aria-label="Extraction method">
+          <div class="method-heading">
+            <span>1</span>
+            <div>
+              <strong>Choose extraction method</strong>
+              <p id="modeCopy">API Vision sends selected product images to Gemini.</p>
+            </div>
+          </div>
+          <div class="method-cards">
+            <button class="method-card active" data-mode="api">
+              <span class="method-title">API Vision</span>
+              <span class="method-desc">Higher accuracy</span>
+            </button>
+            <button class="method-card" data-mode="local">
+              <span class="method-title">Local Pipeline</span>
+              <span class="method-desc">Cheaper</span>
+            </button>
+          </div>
+        </section>
+
+        <section class="upload-band" id="dropZone">
+          <input id="fileInput" type="file" accept="image/*" multiple hidden />
+          <div>
+            <strong>2. Add Images</strong>
+            <span>Drop files or choose images. The app groups sequential filenames into products.</span>
+          </div>
+          <button id="chooseButton">Choose Images</button>
+        </section>
+
+        <section class="status-strip">
+          <div>
+            <span class="metric" id="productCount">0</span>
+            <span>products</span>
+          </div>
+          <div>
+            <span class="metric" id="imageCount">0</span>
+            <span>images</span>
+          </div>
+          <div>
+            <span class="metric" id="doneCount">0</span>
+            <span>complete</span>
+          </div>
+          <div>
+            <span class="metric" id="avgConfidence">0%</span>
+            <span>avg confidence</span>
+          </div>
+        </section>
+
+        <section class="search-band">
+          <div>
+            <strong>Search saved IMDB</strong>
+            <span>Find persisted records by item, barcode, brand, type, package, or manufacturer.</span>
+          </div>
+          <input id="searchInput" placeholder="Search saved records..." />
+          <button id="searchButton">Search</button>
+          <button id="viewAllButton">View All</button>
+        </section>
+
+        <section class="content-grid">
+          <div class="results-panel">
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Product</th>
+                    <th>Source</th>
+                    <th>Confidence</th>
+                    <th>Item</th>
+                    <th>Brand</th>
+                    <th>Weight</th>
+                    <th>Status</th>
+                    <th>Reason</th>
+                  </tr>
+                </thead>
+                <tbody id="resultsBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <aside class="detail-panel">
+            <div id="emptyDetail" class="empty-detail">
+              <strong>Review & edit results here</strong>
+              <span>Select a product row after extraction. Your edits are included in CSV export.</span>
+            </div>
+            <div id="detailContent" hidden>
+              <div class="detail-head">
+                <div>
+                  <h3 id="detailTitle">Review Result</h3>
+                  <p id="detailMeta">Edit fields below before exporting.</p>
+                </div>
+                <button id="retryApiButton">Retry API</button>
+              </div>
+              <div class="thumb-row" id="thumbRow"></div>
+              <div class="duplicate-box" id="duplicateBox" hidden></div>
+              <p class="edit-note">Edit any field below. CSV export uses these corrected values.</p>
+              <div class="field-list" id="fieldList"></div>
+              <details>
+                <summary>Raw output</summary>
+                <pre id="rawOutput"></pre>
+              </details>
+            </div>
+          </aside>
+        </section>
+      </main>
+    </div>
+    <script src="/app.js"></script>
+  </body>
+</html>
