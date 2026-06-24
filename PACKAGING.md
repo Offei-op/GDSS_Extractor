@@ -11,6 +11,8 @@ gdss-extractor-app/
   setup_all.bat
   setup_all.ps1
   setup_model.bat
+  setup_secure_phone.bat
+  setup_secure_phone.ps1
   prepare_for_shipping.bat
   run_windows.bat
   README_FIRST.txt
@@ -73,11 +75,15 @@ mymodel
 
 The app binds to `0.0.0.0:8765` so a phone on the same Wi-Fi can connect.
 
-The desktop UI shows a QR code for:
+By default, the desktop UI shows a LAN QR code for:
 
 ```text
 http://<computer-lan-ip>:8765/phone
 ```
+
+For live phone video, run `setup_secure_phone.bat` once and use **Start HTTPS Camera Link** in the app.
+The QR then changes to a temporary trusted `https://...trycloudflare.com/phone` URL. A restricted local
+gateway ensures the tunnel cannot access IMDB records, API-key configuration, exports, or desktop actions.
 
 If it fails, allow Python through Windows Firewall on private networks.
 

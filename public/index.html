@@ -23,6 +23,8 @@
           <p class="settings-note">Scan to add one product at a time.</p>
           <small id="phoneUrlText"></small>
           <a id="phoneLink" class="sidebar-link" href="/phone" target="_blank">Open Phone Capture</a>
+          <button id="securePhoneButton">Start HTTPS Camera Link</button>
+          <small id="securePhoneStatus">HTTPS is required for live camera access on phones.</small>
           <button id="pullPhoneButton">Check Phone Queue</button>
         </section>
 
@@ -50,8 +52,24 @@
             </select>
           </label>
           <label>
+            Automatic grouping
+            <select id="groupingMode">
+              <option value="sequential" selected>Sequential filename runs</option>
+              <option value="one">One image per product</option>
+              <option value="all">All images are one product</option>
+            </select>
+          </label>
+          <label>
+            Parallel products
+            <input id="batchConcurrency" type="number" min="1" max="4" value="2" />
+          </label>
+          <label>
             Output tokens
             <input id="numPredict" type="number" min="64" max="512" value="256" />
+          </label>
+          <label>
+            API automatic retries
+            <input id="apiRetries" type="number" min="0" max="5" value="2" />
           </label>
         </details>
 
@@ -89,7 +107,7 @@
           <summary>Export & Storage</summary>
           <label>
             Export folder
-            <input id="exportDir" value="C:\Users\Papa Offei\Documents\Codex\2026-06-09\look-in-my-gdss-hackathon-folder\outputs\gdss-extractor-app\downloads" />
+            <input id="exportDir" placeholder="Project downloads folder (default)" />
           </label>
           <button id="saveDbButton" disabled>Save Results to IMDB</button>
           <button id="clearDbButton" class="danger">Delete IMDB Records</button>
@@ -138,6 +156,17 @@
           <button id="chooseButton">Choose Images</button>
         </section>
 
+        <details class="grouping-panel" id="groupingPanel" hidden>
+          <summary class="grouping-head">
+            <div>
+              <strong>3. Review product groups <small>(optional)</small></strong>
+              <span>Open only when you need to split, merge, or remove images.</span>
+            </div>
+            <span class="badge good" id="groupingBadge">Grouping ready</span>
+          </summary>
+          <div class="grouping-grid" id="groupingGrid"></div>
+        </details>
+
         <section class="status-strip">
           <div>
             <span class="metric" id="productCount">0</span>
@@ -179,8 +208,10 @@
                     <th>Item</th>
                     <th>Brand</th>
                     <th>Weight</th>
+                    <th>Barcode</th>
                     <th>Status</th>
                     <th>Reason</th>
+                    <th>Action</th>
                   </tr>
                 </thead>
                 <tbody id="resultsBody"></tbody>
@@ -199,9 +230,10 @@
                   <h3 id="detailTitle">Review Result</h3>
                   <p id="detailMeta">Edit fields below before exporting.</p>
                 </div>
-                <button id="retryApiButton">Retry API</button>
+                <button id="retryApiButton">Retry Product</button>
               </div>
               <div class="thumb-row" id="thumbRow"></div>
+              <div class="barcode-box" id="barcodeBox" hidden></div>
               <div class="duplicate-box" id="duplicateBox" hidden></div>
               <p class="edit-note">Edit any field below. CSV export uses these corrected values.</p>
               <div class="field-list" id="fieldList"></div>
@@ -213,6 +245,38 @@
           </aside>
         </section>
       </main>
+    </div>
+
+    <div class="modal-backdrop" id="barcodeFixModal" hidden>
+      <section class="barcode-fix-modal" role="dialog" aria-modal="true" aria-labelledby="barcodeFixTitle">
+        <div class="barcode-fix-head">
+          <div>
+            <h2 id="barcodeFixTitle">Fix Barcode</h2>
+            <p>Inspect every product image, enter the printed digits, then validate again.</p>
+          </div>
+          <button id="barcodeFixClose" aria-label="Close barcode correction">Close</button>
+        </div>
+        <div class="barcode-viewer">
+          <button id="barcodeImagePrevious" class="viewer-nav" aria-label="Previous image">&#8592;</button>
+          <div class="barcode-image-stage">
+            <img id="barcodeFixImage" alt="Selected product image" />
+            <div class="barcode-image-meta">
+              <strong id="barcodeImageCounter">Image 0 of 0</strong>
+              <span id="barcodeImageName"></span>
+            </div>
+          </div>
+          <button id="barcodeImageNext" class="viewer-nav" aria-label="Next image">&#8594;</button>
+        </div>
+        <label class="barcode-correction-field">
+          Correct barcode
+          <input id="barcodeCorrectionInput" inputmode="numeric" autocomplete="off" placeholder="Enter 8, 12, 13, or 14 digits" />
+        </label>
+        <div class="barcode-fix-feedback" id="barcodeFixFeedback"></div>
+        <div class="barcode-fix-actions">
+          <button id="barcodeFixCancel">Cancel</button>
+          <button id="barcodeFixSave" class="primary">Save &amp; Validate</button>
+        </div>
+      </section>
     </div>
     <script src="/app.js"></script>
   </body>

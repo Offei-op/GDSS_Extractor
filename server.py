@@ -9,6 +9,7 @@ import os
 import re
 import sqlite3
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -29,8 +30,13 @@ DB_PATH = APP_DIR / "imdb.sqlite3"
 CONFIG_PATH = APP_DIR / "config.json"
 PHONE_INBOX: list[dict] = []
 GEMINI_MODEL = "gemini-2.5-flash-lite"
+APP_VERSION = "2026.06.24"
 LOCAL_SETUP_LOG = APP_DIR / "local_setup.log"
 LOCAL_SETUP_PROCESS: subprocess.Popen | None = None
+SECURE_TUNNEL_PROCESS: subprocess.Popen | None = None
+SECURE_TUNNEL_URL = ""
+SECURE_TUNNEL_LOG = APP_DIR / "secure_tunnel.log"
+SECURE_TUNNEL_LOG_HANDLE = None
 
 SCHEMA_KEYS = [
     "ITEM_NAME",
@@ -530,6 +536,102 @@ def read_setup_log_tail() -> str:
     return text[-4000:]
 
 
+def phone_gateway_port() -> int:
+    default = int(os.environ.get("GDSS_PORT", "8765")) + 1
+    return int(os.environ.get("GDSS_PHONE_GATEWAY_PORT", str(default)))
+
+
+def get_phone_url() -> str:
+    configured = os.environ.get("GDSS_PUBLIC_URL", "").strip().rstrip("/")
+    if configured:
+        return f"{configured}/phone"
+    if SECURE_TUNNEL_URL and SECURE_TUNNEL_PROCESS is not None and SECURE_TUNNEL_PROCESS.poll() is None:
+        return f"{SECURE_TUNNEL_URL.rstrip('/')}/phone"
+    port = int(os.environ.get("GDSS_PORT", "8765"))
+    return f"http://{get_lan_ip()}:{port}/phone"
+
+
+def find_cloudflared() -> str:
+    found = shutil.which("cloudflared")
+    if found:
+        return found
+    candidates = [
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "WinGet" / "Links" / "cloudflared.exe",
+        Path(os.environ.get("ProgramFiles", "")) / "cloudflared" / "cloudflared.exe",
+        Path(os.environ.get("ProgramFiles(x86)", "")) / "cloudflared" / "cloudflared.exe",
+    ]
+    for candidate in candidates:
+        if candidate.exists():
+            return str(candidate)
+    return ""
+
+
+def secure_tunnel_status() -> dict:
+    running = SECURE_TUNNEL_PROCESS is not None and SECURE_TUNNEL_PROCESS.poll() is None
+    return {
+        "available": bool(find_cloudflared()),
+        "running": running,
+        "secure": get_phone_url().startswith("https://"),
+        "url": get_phone_url(),
+        "logTail": SECURE_TUNNEL_LOG.read_text(encoding="utf-8", errors="replace")[-2000:]
+        if SECURE_TUNNEL_LOG.exists()
+        else "",
+    }
+
+
+def start_secure_tunnel() -> dict:
+    global SECURE_TUNNEL_PROCESS, SECURE_TUNNEL_URL, SECURE_TUNNEL_LOG_HANDLE
+
+    if SECURE_TUNNEL_PROCESS is not None and SECURE_TUNNEL_PROCESS.poll() is None and SECURE_TUNNEL_URL:
+        return {"ok": True, "message": "Secure phone link is already running.", **secure_tunnel_status()}
+
+    executable = find_cloudflared()
+    if not executable:
+        return {
+            "ok": False,
+            "error": "Cloudflared is not installed. Run setup_secure_phone.bat once, then restart the app.",
+            **secure_tunnel_status(),
+        }
+
+    SECURE_TUNNEL_URL = ""
+    SECURE_TUNNEL_LOG.write_text("", encoding="utf-8")
+    SECURE_TUNNEL_LOG_HANDLE = SECURE_TUNNEL_LOG.open("a", encoding="utf-8")
+    command = [
+        executable,
+        "tunnel",
+        "--url",
+        f"http://127.0.0.1:{phone_gateway_port()}",
+        "--no-autoupdate",
+    ]
+    try:
+        SECURE_TUNNEL_PROCESS = subprocess.Popen(
+            command,
+            cwd=str(APP_DIR),
+            stdout=SECURE_TUNNEL_LOG_HANDLE,
+            stderr=subprocess.STDOUT,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except OSError as exc:
+        return {"ok": False, "error": f"Could not start Cloudflare Tunnel: {exc}", **secure_tunnel_status()}
+
+    pattern = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com", re.IGNORECASE)
+    for _ in range(80):
+        if SECURE_TUNNEL_PROCESS.poll() is not None:
+            break
+        time.sleep(0.25)
+        log_text = SECURE_TUNNEL_LOG.read_text(encoding="utf-8", errors="replace")
+        match = pattern.search(log_text)
+        if match:
+            SECURE_TUNNEL_URL = match.group(0)
+            return {"ok": True, "message": "Secure HTTPS phone link is ready.", **secure_tunnel_status()}
+
+    return {
+        "ok": False,
+        "error": "The secure tunnel did not produce an HTTPS URL. Check secure_tunnel.log and try again.",
+        **secure_tunnel_status(),
+    }
+
+
 def start_local_setup() -> dict:
     global LOCAL_SETUP_PROCESS
     if LOCAL_SETUP_PROCESS is not None and LOCAL_SETUP_PROCESS.poll() is None:
@@ -662,10 +764,92 @@ def normalize_record(parsed: dict | None) -> dict:
     return record
 
 
+def validate_barcode(value: str) -> dict:
+    """Validate a GTIN-8, UPC-A/GTIN-12, EAN-13, or GTIN-14 check digit."""
+    barcode = re.sub(r"\D", "", str(value or ""))
+    result = {
+        "barcode": barcode,
+        "status": "missing",
+        "valid": False,
+        "symbology": "",
+        "expected_check_digit": "",
+        "actual_check_digit": barcode[-1:] if barcode else "",
+        "message": "No barcode detected.",
+    }
+    if not barcode:
+        return result
+
+    symbologies = {
+        8: "GTIN-8",
+        12: "UPC-A / GTIN-12",
+        13: "EAN-13 / GTIN-13",
+        14: "GTIN-14",
+    }
+    symbology = symbologies.get(len(barcode), "")
+    result["symbology"] = symbology
+    if not symbology:
+        result["status"] = "invalid_length"
+        result["message"] = "Barcode must contain 8, 12, 13, or 14 digits."
+        return result
+
+    payload = barcode[:-1]
+    weighted_sum = sum(
+        int(digit) * (3 if index % 2 == 0 else 1)
+        for index, digit in enumerate(reversed(payload))
+    )
+    expected = str((10 - (weighted_sum % 10)) % 10)
+    result["expected_check_digit"] = expected
+    if barcode[-1] != expected:
+        result["status"] = "invalid_checksum"
+        result["message"] = f"Invalid {symbology} check digit; expected {expected}."
+        return result
+
+    result["status"] = "valid"
+    result["valid"] = True
+    result["message"] = f"Valid {symbology} barcode."
+    return result
+
+
+def reconcile_barcodes(model_value: str, scanner_value: str) -> dict:
+    model = validate_barcode(model_value)
+    scanner = validate_barcode(scanner_value)
+    conflict = bool(model["barcode"] and scanner["barcode"] and model["barcode"] != scanner["barcode"])
+
+    if scanner["valid"]:
+        chosen = dict(scanner)
+        source = "scanner"
+    elif model["valid"]:
+        chosen = dict(model)
+        source = "model"
+    elif scanner["barcode"]:
+        chosen = dict(scanner)
+        source = "scanner"
+    else:
+        chosen = dict(model)
+        source = "model" if model["barcode"] else "none"
+
+    chosen.update(
+        {
+            "source": source,
+            "conflict": conflict,
+            "model_barcode": model["barcode"],
+            "scanner_barcode": scanner["barcode"],
+            "model_valid": model["valid"],
+            "scanner_valid": scanner["valid"],
+        }
+    )
+    if conflict:
+        chosen["message"] = (
+            f"Scanner/model conflict. Using {source} barcode {chosen['barcode']}. "
+            f"Scanner: {scanner['barcode']}; model: {model['barcode']}."
+        )
+    return chosen
+
+
 def confidence(record: dict) -> tuple[float, list[str]]:
     missing = [key for key in IMPORTANT_KEYS if not record.get(key, "").strip()]
     filled_score = (len(IMPORTANT_KEYS) - len(missing)) / len(IMPORTANT_KEYS)
-    barcode_bonus = 0.10 if record.get("BARCODE", "").strip() else 0.0
+    barcode_bonus = 0.10 if validate_barcode(record.get("BARCODE", ""))["valid"] else 0.0
     return min(1.0, filled_score + barcode_bonus), missing
 
 
@@ -827,22 +1011,36 @@ def run_barcode_reader(image_paths: list[Path]) -> str:
     except Exception:
         return ""
 
+    candidates = []
     for path in image_paths:
         try:
             decoded = decode(Image.open(path))
         except Exception:
             decoded = []
-        if decoded:
-            return decoded[0].data.decode("utf-8", errors="ignore")
-    return ""
+        for item in decoded:
+            candidate = item.data.decode("utf-8", errors="ignore")
+            if candidate and candidate not in candidates:
+                candidates.append(candidate)
+
+    # Prefer a candidate with a valid GS1 check digit when an image contains
+    # multiple machine-readable symbols (for example, a QR code and EAN-13).
+    for candidate in candidates:
+        if validate_barcode(candidate)["valid"]:
+            return candidate
+    return candidates[0] if candidates else ""
 
 
 def local_pipeline_content(ocr_text: str, barcode: str) -> str:
     return ocr_text
 
 
-def call_local_pipeline(product: dict, settings: dict) -> tuple[str, dict]:
-    image_paths = write_temp_images(product)
+def call_local_pipeline(
+    product: dict,
+    settings: dict,
+    image_paths: list[Path] | None = None,
+    barcode: str = "",
+) -> tuple[str, dict]:
+    image_paths = image_paths if image_paths is not None else write_temp_images(product)
     resize_enabled = bool(settings.get("localResize", True))
     if resize_enabled:
         max_side = int(settings.get("localResizeMaxSide") or 1900)
@@ -850,7 +1048,7 @@ def call_local_pipeline(product: dict, settings: dict) -> tuple[str, dict]:
     ocr_text = run_paddle_ocr(image_paths)
     if not ocr_text.strip():
         raise RuntimeError("PaddleOCR ran but returned no text for the selected images.")
-    barcode = run_barcode_reader(image_paths)
+    barcode = barcode or run_barcode_reader(image_paths)
     content = local_pipeline_content(ocr_text, barcode)
     raw, meta = call_ollama_text(content, settings, LOCAL_PIPELINE_PROMPT)
     meta["provider"] = "local-pipeline"
@@ -895,27 +1093,73 @@ def call_gemini(product: dict, settings: dict) -> tuple[str, dict]:
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=600) as response:
-        result = json.loads(response.read().decode("utf-8"))
+    retryable_statuses = {429, 500, 502, 503, 504}
+    max_attempts = 1 + max(0, min(5, int(settings.get("apiRetries", 2))))
+    result = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=600) as response:
+                result = json.loads(response.read().decode("utf-8"))
+            break
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")
+            if exc.code in retryable_statuses and attempt < max_attempts:
+                retry_after = exc.headers.get("Retry-After", "") if exc.headers else ""
+                try:
+                    delay = max(0.0, min(30.0, float(retry_after)))
+                except (TypeError, ValueError):
+                    delay = min(8.0, 1.5 * (2 ** (attempt - 1)))
+                time.sleep(delay)
+                continue
+            if exc.code in retryable_statuses:
+                raise RuntimeError(
+                    f"Gemini is temporarily busy or unavailable after {attempt} attempts "
+                    f"(HTTP {exc.code}). Use Retry Product to try again."
+                ) from exc
+            try:
+                api_message = json.loads(body).get("error", {}).get("message", "")
+            except json.JSONDecodeError:
+                api_message = ""
+            raise RuntimeError(api_message or f"Gemini API request failed with HTTP {exc.code}.") from exc
+        except (urllib.error.URLError, TimeoutError) as exc:
+            if attempt < max_attempts:
+                time.sleep(min(8.0, 1.5 * (2 ** (attempt - 1))))
+                continue
+            raise RuntimeError(
+                f"Gemini could not be reached after {attempt} attempts. Use Retry Product to try again."
+            ) from exc
+
+    if result is None:
+        raise RuntimeError("Gemini did not return a response.")
     candidates = result.get("candidates", [])
     parts = candidates[0].get("content", {}).get("parts", []) if candidates else []
     text = "".join(part.get("text", "") for part in parts)
-    return text, {"provider": "gemini", "model": model}
+    return text, {"provider": "gemini", "model": model, "attempts": attempt}
 
 
 def run_provider(provider: str, product: dict, settings: dict) -> dict:
     start = time.perf_counter()
-    if provider == "local":
-        raw, meta = call_local_pipeline(product, settings)
-    elif provider == "api":
-        raw, meta = call_gemini(product, settings)
-    else:
-        raise RuntimeError(f"Unknown provider: {provider}")
+    image_paths = write_temp_images(product)
+    scanner_barcode = run_barcode_reader(image_paths)
+    try:
+        if provider == "local":
+            raw, meta = call_local_pipeline(product, settings, image_paths, scanner_barcode)
+        elif provider == "api":
+            raw, meta = call_gemini(product, settings)
+        else:
+            raise RuntimeError(f"Unknown provider: {provider}")
+    finally:
+        if image_paths:
+            shutil.rmtree(image_paths[0].parent, ignore_errors=True)
+
+    meta["barcode"] = scanner_barcode
 
     parsed = parse_jsonish(raw)
     record = normalize_record(parsed)
-    if provider == "local" and meta.get("barcode"):
-        record["BARCODE"] = re.sub(r"\D", "", meta["barcode"])
+    model_barcode = record["BARCODE"]
+    scanner_barcode = meta.get("barcode", "")
+    barcode_validation = reconcile_barcodes(model_barcode, scanner_barcode)
+    record["BARCODE"] = barcode_validation["barcode"]
     score, missing = confidence(record)
     result = {
         "ok": parsed is not None,
@@ -928,6 +1172,8 @@ def run_provider(provider: str, product: dict, settings: dict) -> dict:
         "raw": raw,
         "ocr_text": meta.get("ocr_text", ""),
         "decoded_barcode": meta.get("barcode", ""),
+        "barcode_validation": barcode_validation,
+        "api_attempts": meta.get("attempts", 1),
     }
     if parsed is None:
         preview = raw.replace("\n", " ")[:240]
@@ -1009,12 +1255,19 @@ class AppHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/health":
             init_db()
-            json_response(self, 200, {"ok": True})
+            json_response(
+                self,
+                200,
+                {
+                    "ok": True,
+                    "app": "gdss-product-extractor",
+                    "version": APP_VERSION,
+                    "features": ["barcode-validation", "batch-grouping", "live-camera", "secure-phone"],
+                },
+            )
             return
         if path == "/api/phone-url":
-            port = int(os.environ.get("GDSS_PORT", "8765"))
-            url = f"http://{get_lan_ip()}:{port}/phone"
-            json_response(self, 200, {"url": url})
+            json_response(self, 200, secure_tunnel_status())
             return
         if path == "/api/config":
             config = read_config()
@@ -1033,9 +1286,7 @@ class AppHandler(BaseHTTPRequestHandler):
             json_response(self, 200, local_pipeline_status())
             return
         if path == "/api/phone-qr":
-            port = int(os.environ.get("GDSS_PORT", "8765"))
-            url = f"http://{get_lan_ip()}:{port}/phone"
-            bytes_response(self, 200, qr_png(url), "image/png")
+            bytes_response(self, 200, qr_png(get_phone_url()), "image/png")
             return
         if path == "/api/records":
             params = urlparse(self.path).query
@@ -1124,6 +1375,16 @@ class AppHandler(BaseHTTPRequestHandler):
             json_response(self, 200, start_local_setup())
             return
 
+        if path == "/api/start-secure-phone":
+            result = start_secure_tunnel()
+            json_response(self, 200 if result.get("ok") else 503, result)
+            return
+
+        if path == "/api/validate-barcode":
+            validation = validate_barcode(payload.get("barcode", ""))
+            json_response(self, 200, {"ok": True, "validation": validation})
+            return
+
         if path == "/api/clear-phone-inbox":
             count = len(PHONE_INBOX)
             PHONE_INBOX.clear()
@@ -1178,15 +1439,42 @@ class AppHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+class PhoneGatewayHandler(AppHandler):
+    """Restricted origin exposed by the HTTPS tunnel."""
+
+    PUBLIC_GET_PATHS = {"/phone", "/phone.css", "/phone.js", "/api/health"}
+
+    def do_GET(self) -> None:
+        if urlparse(self.path).path not in self.PUBLIC_GET_PATHS:
+            json_response(self, 404, {"error": "Not found"})
+            return
+        super().do_GET()
+
+    def do_POST(self) -> None:
+        if urlparse(self.path).path != "/api/phone-product":
+            json_response(self, 404, {"error": "Not found"})
+            return
+        super().do_POST()
+
+
 def main() -> int:
     host = os.environ.get("GDSS_HOST", "0.0.0.0")
     port = int(os.environ.get("GDSS_PORT", "8765"))
+    init_db()
+    gateway = ThreadingHTTPServer(("127.0.0.1", phone_gateway_port()), PhoneGatewayHandler)
+    threading.Thread(target=gateway.serve_forever, name="gdss-phone-gateway", daemon=True).start()
     server = ThreadingHTTPServer((host, port), AppHandler)
     lan_ip = get_lan_ip()
     print(f"GDSS Extractor running at http://127.0.0.1:{port}")
     print(f"Phone intake page: http://{lan_ip}:{port}/phone")
+    print(f"Restricted phone gateway: http://127.0.0.1:{phone_gateway_port()}")
     print("Press Ctrl+C to stop.")
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    finally:
+        gateway.shutdown()
+        if SECURE_TUNNEL_PROCESS is not None and SECURE_TUNNEL_PROCESS.poll() is None:
+            SECURE_TUNNEL_PROCESS.terminate()
     return 0
 
 

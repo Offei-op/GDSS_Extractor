@@ -16,9 +16,28 @@
         </div>
       </header>
 
+      <section class="live-card">
+        <div class="live-stage" id="liveStage">
+          <video id="liveVideo" autoplay muted playsinline></video>
+          <div class="live-placeholder" id="livePlaceholder">
+            <strong>Live camera</strong>
+            <span>Start the rear camera, then capture front, back, and barcode views.</span>
+          </div>
+          <canvas id="captureCanvas" hidden></canvas>
+        </div>
+        <div class="live-controls">
+          <button id="startCameraButton" class="camera-primary">Start Live Camera</button>
+          <button id="captureFrameButton" class="capture-frame" disabled>Capture Frame</button>
+          <button id="stopCameraButton" disabled>Stop</button>
+        </div>
+        <p id="cameraStatus" class="camera-status"></p>
+      </section>
+
       <section class="capture-card">
-        <label class="camera-button">
-          Take Product Photo
+        <strong>Camera fallback</strong>
+        <p>Use these options if live camera access is unavailable.</p>
+        <label class="camera-button secondary">
+          Take a Standard Photo
           <input id="cameraInput" type="file" accept="image/*" capture="environment" hidden />
         </label>
         <label class="camera-button secondary">

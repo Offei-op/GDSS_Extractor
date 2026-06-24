@@ -1,3 +1,2 @@
-pyzbar
 paddleocr
 paddlepaddle
