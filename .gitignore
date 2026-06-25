@@ -2,6 +2,7 @@
 __pycache__/
 *.pyc
 config.json
+local_runtime.json
 imdb.sqlite3
 downloads/*.csv
 secure_tunnel.log

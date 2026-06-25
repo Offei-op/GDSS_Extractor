@@ -1,0 +1,12 @@
+Starting Local Pipeline setup (external)...
+GDSS Local Pipeline Setup
+Selected Paddle profile: external
+Using existing Python for OCR: C:\Users\Papa Offei\AppData\Local\Programs\Python\Python313\python.exe
+INFO: Could not find files for the given pattern(s).
+C:\Users\Papa Offei\AppData\Local\Programs\Python\Python313\Lib\site-packages\paddle\utils\cpp_extension\extension_utils.py:718: UserWarning: No ccache found. Please be aware that recompiling all source files may be required. You can download and install ccache from: https://github.com/ccache/ccache/blob/master/doc/INSTALL.md
+  warnings.warn(warning_message)
+C:\Users\Papa Offei\AppData\Local\Programs\Python\Python313\Lib\site-packages\requests\__init__.py:113: RequestsDependencyWarning: urllib3 (2.5.0) or chardet (7.4.3)/charset_normalizer (3.4.2) doesn't match a supported version!
+  warnings.warn(
+[transformers] PyTorch was not found. Models won't be available and only tokenizers, configuration and file/data utilities can be used.
+external PaddleOCR OK 3.2.0
+External Python runtime saved. Main app dependencies are unchanged.

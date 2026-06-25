@@ -18,6 +18,7 @@ import socket
 import shutil
 import subprocess
 import importlib.util
+import mimetypes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
@@ -28,15 +29,31 @@ PUBLIC_DIR = APP_DIR / "public"
 DOWNLOAD_DIR = APP_DIR / "downloads"
 DB_PATH = APP_DIR / "imdb.sqlite3"
 CONFIG_PATH = APP_DIR / "config.json"
+LOCAL_RUNTIME_PATH = APP_DIR / "local_runtime.json"
 PHONE_INBOX: list[dict] = []
 GEMINI_MODEL = "gemini-2.5-flash-lite"
-APP_VERSION = "2026.06.24"
+APP_VERSION = "2026.06.25.6"
+GEMINI_FLASH_LITE_PRICING = {
+    "currency": "USD",
+    "model": GEMINI_MODEL,
+    "input_per_1m": 0.10,
+    "output_per_1m": 0.40,
+    "source": "https://ai.google.dev/gemini-api/docs/pricing",
+}
 LOCAL_SETUP_LOG = APP_DIR / "local_setup.log"
 LOCAL_SETUP_PROCESS: subprocess.Popen | None = None
 SECURE_TUNNEL_PROCESS: subprocess.Popen | None = None
 SECURE_TUNNEL_URL = ""
 SECURE_TUNNEL_LOG = APP_DIR / "secure_tunnel.log"
 SECURE_TUNNEL_LOG_HANDLE = None
+EXTRACTION_STATUS = {
+    "running": False,
+    "product_id": "",
+    "mode": "",
+    "stage": "idle",
+    "detail": "",
+    "updated_at": "",
+}
 
 SCHEMA_KEYS = [
     "ITEM_NAME",
@@ -56,6 +73,7 @@ SCHEMA_KEYS = [
 
 IMPORTANT_KEYS = ["ITEM_NAME", "BRAND", "WEIGHT", "PACKAGING_TYPE", "TYPE"]
 OCR_ENGINE = None
+OCR_ENGINE_MODEL: dict = {}
 
 PACKAGING_CANONICAL = {
     "SACHET": "SACHET",
@@ -188,6 +206,26 @@ def json_response(handler: BaseHTTPRequestHandler, status: int, payload: dict) -
     handler.wfile.write(body)
 
 
+def set_extraction_status(
+    stage: str,
+    detail: str = "",
+    *,
+    running: bool = True,
+    product_id: str = "",
+    mode: str = "",
+) -> None:
+    EXTRACTION_STATUS.update(
+        {
+            "running": running,
+            "product_id": product_id or EXTRACTION_STATUS.get("product_id", ""),
+            "mode": mode or EXTRACTION_STATUS.get("mode", ""),
+            "stage": stage,
+            "detail": detail,
+            "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }
+    )
+
+
 def text_response(handler: BaseHTTPRequestHandler, status: int, text: str, content_type: str) -> None:
     body = text.encode("utf-8")
     handler.send_response(status)
@@ -297,6 +335,35 @@ def read_config() -> dict:
 
 def write_config(config: dict) -> None:
     CONFIG_PATH.write_text(json.dumps(config, indent=2), encoding="utf-8")
+
+
+def read_local_runtime() -> dict:
+    if not LOCAL_RUNTIME_PATH.exists():
+        return {
+            "profile": "cpu",
+            "runtime_file": str(LOCAL_RUNTIME_PATH),
+            "runtime_file_exists": False,
+        }
+    try:
+        payload = json.loads(LOCAL_RUNTIME_PATH.read_text(encoding="utf-8-sig"))
+        profile = str(payload.get("profile") or "cpu").lower()
+        if profile not in {"cpu", "gpu", "external"}:
+            profile = "cpu"
+        runtime = {
+            "profile": profile,
+            "runtime_file": str(LOCAL_RUNTIME_PATH),
+            "runtime_file_exists": True,
+        }
+        if profile == "external":
+            runtime["python"] = str(payload.get("python") or "").strip()
+        return runtime
+    except (json.JSONDecodeError, OSError) as exc:
+        return {
+            "profile": "cpu",
+            "runtime_file": str(LOCAL_RUNTIME_PATH),
+            "runtime_file_exists": LOCAL_RUNTIME_PATH.exists(),
+            "runtime_file_error": str(exc),
+        }
 
 
 def masked_key(value: str) -> str:
@@ -440,6 +507,59 @@ def save_records(results: list[dict]) -> int:
     return {"inserted": count, "updated": updated}
 
 
+def get_record(record_id: int) -> dict | None:
+    init_db()
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT * FROM imdb_records WHERE id = ?", (record_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def update_record(record_id: int, record: dict) -> dict:
+    init_db()
+    normalized = normalize_central_record(record)
+    dedupe_key = make_dedupe_key(normalized)
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    with sqlite3.connect(DB_PATH) as conn:
+        exists = conn.execute("SELECT id FROM imdb_records WHERE id = ?", (record_id,)).fetchone()
+        if not exists:
+            raise KeyError("Saved IMDB record not found.")
+
+        barcode = normalized.get("BARCODE", "").strip()
+        if barcode:
+            duplicate = conn.execute(
+                "SELECT id FROM imdb_records WHERE BARCODE = ? AND id <> ? LIMIT 1",
+                (barcode, record_id),
+            ).fetchone()
+            if duplicate:
+                raise ValueError(f"Another saved record already uses barcode {barcode}.")
+
+        if dedupe_key:
+            duplicate = conn.execute(
+                "SELECT id FROM imdb_records WHERE dedupe_key = ? AND id <> ? LIMIT 1",
+                (dedupe_key, record_id),
+            ).fetchone()
+            if duplicate:
+                raise ValueError("Another saved record already matches this brand/type/weight/package/manufacturer key.")
+
+        assignments = ", ".join(f"{key} = ?" for key in SCHEMA_KEYS)
+        conn.execute(
+            f"UPDATE imdb_records SET {assignments}, dedupe_key = ?, updated_at = ? WHERE id = ?",
+            [normalized[key] for key in SCHEMA_KEYS] + [dedupe_key, now, record_id],
+        )
+    updated = get_record(record_id)
+    if not updated:
+        raise KeyError("Saved IMDB record not found after update.")
+    return updated
+
+
+def delete_record(record_id: int) -> bool:
+    init_db()
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.execute("DELETE FROM imdb_records WHERE id = ?", (record_id,))
+    return cursor.rowcount > 0
+
+
 def find_existing_record_id(conn: sqlite3.Connection, record: dict, dedupe_key: str) -> int | None:
     barcode = record.get("BARCODE", "").strip()
     if barcode:
@@ -484,6 +604,25 @@ def clear_records() -> int:
 
 
 def local_pipeline_status() -> dict:
+    runtime = read_local_runtime()
+    if runtime.get("profile") == "external":
+        checks = {
+            "paddleocr": check_external_paddle(runtime.get("python", "")),
+            "paddle": {"ok": True, "message": "provided by external Python"},
+            "pyzbar": check_python_import("pyzbar.pyzbar"),
+            "pillow": check_python_import("PIL"),
+            "ollama": check_ollama(),
+            "model": check_ollama_model("mymodel"),
+        }
+        ready = all(item["ok"] for item in checks.values())
+        running = LOCAL_SETUP_PROCESS is not None and LOCAL_SETUP_PROCESS.poll() is None
+        return {
+            "ready": ready,
+            "running": running,
+            "runtime": runtime,
+            "checks": checks,
+            "logTail": read_setup_log_tail(),
+        }
     checks = {
         "paddleocr": check_python_import("paddleocr"),
         "paddle": check_python_import("paddle"),
@@ -497,6 +636,7 @@ def local_pipeline_status() -> dict:
     return {
         "ready": ready,
         "running": running,
+        "runtime": runtime,
         "checks": checks,
         "logTail": read_setup_log_tail(),
     }
@@ -507,6 +647,12 @@ def check_python_import(module: str) -> dict:
     if spec:
         return {"ok": True, "message": "installed"}
     return {"ok": False, "message": "not installed"}
+
+
+def check_external_paddle(python_exe: str) -> dict:
+    if not python_exe or not Path(python_exe).exists():
+        return {"ok": False, "message": "external python.exe not configured"}
+    return {"ok": True, "message": "configured; Install/Apply verifies PaddleOCR on gpu:0"}
 
 
 def check_ollama() -> dict:
@@ -632,23 +778,35 @@ def start_secure_tunnel() -> dict:
     }
 
 
-def start_local_setup() -> dict:
+def start_local_setup(profile: str = "cpu", external_python: str = "") -> dict:
     global LOCAL_SETUP_PROCESS
+    profile = profile if profile in {"cpu", "gpu", "external"} else "cpu"
     if LOCAL_SETUP_PROCESS is not None and LOCAL_SETUP_PROCESS.poll() is None:
         return {"ok": True, "running": True, "message": "Local setup is already running."}
     script = APP_DIR / "setup_local.ps1"
     if not script.exists():
         return {"ok": False, "message": "setup_local.ps1 was not found."}
-    LOCAL_SETUP_LOG.write_text("Starting Local Pipeline setup...\n", encoding="utf-8")
+    LOCAL_SETUP_LOG.write_text(f"Starting Local Pipeline setup ({profile})...\n", encoding="utf-8")
     log = LOCAL_SETUP_LOG.open("a", encoding="utf-8")
     LOCAL_SETUP_PROCESS = subprocess.Popen(
-        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(script),
+            "-Profile",
+            profile,
+            "-ExternalPython",
+            external_python,
+        ],
         cwd=str(APP_DIR),
         stdout=log,
         stderr=subprocess.STDOUT,
         creationflags=subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0,
     )
-    return {"ok": True, "running": True, "message": "Local setup started."}
+    return {"ok": True, "running": True, "message": f"Local setup started ({profile})."}
 
 
 def parse_jsonish(text: str) -> dict | None:
@@ -853,6 +1011,44 @@ def confidence(record: dict) -> tuple[float, list[str]]:
     return min(1.0, filled_score + barcode_bonus), missing
 
 
+def gemini_cost_estimate(usage: dict | None, attempts: int = 1) -> dict:
+    usage = usage or {}
+    input_tokens = int(usage.get("promptTokenCount") or usage.get("inputTokenCount") or 0)
+    output_tokens = int(usage.get("candidatesTokenCount") or usage.get("outputTokenCount") or 0)
+    total_tokens = int(usage.get("totalTokenCount") or (input_tokens + output_tokens))
+    input_cost = input_tokens * GEMINI_FLASH_LITE_PRICING["input_per_1m"] / 1_000_000
+    output_cost = output_tokens * GEMINI_FLASH_LITE_PRICING["output_per_1m"] / 1_000_000
+    return {
+        "model": GEMINI_MODEL,
+        "currency": GEMINI_FLASH_LITE_PRICING["currency"],
+        "pricing_source": GEMINI_FLASH_LITE_PRICING["source"],
+        "input_per_1m": GEMINI_FLASH_LITE_PRICING["input_per_1m"],
+        "output_per_1m": GEMINI_FLASH_LITE_PRICING["output_per_1m"],
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "total_tokens": total_tokens,
+        "attempts": attempts,
+        "usd": round(input_cost + output_cost, 8),
+        "basis": "Gemini usageMetadata token counts returned by the API.",
+    }
+
+
+def local_cost_estimate() -> dict:
+    return {
+        "model": "local-pipeline",
+        "currency": "USD",
+        "pricing_source": "",
+        "input_per_1m": 0,
+        "output_per_1m": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "total_tokens": 0,
+        "attempts": 1,
+        "usd": 0,
+        "basis": "No external API token charge; local electricity/hardware costs are not metered by the app.",
+    }
+
+
 def image_payloads(images: list[dict]) -> list[str]:
     payloads = []
     for image in images:
@@ -902,8 +1098,23 @@ def call_ollama_text(content: str, settings: dict, prompt: str) -> tuple[str, di
     return result.get("message", {}).get("content", ""), {"provider": "ollama", "model": model}
 
 
-def get_ocr_engine():
-    global OCR_ENGINE
+def ocr_engine_candidates(device: str) -> list[dict]:
+    return [
+        {
+            "lang": "en",
+            "device": device,
+            "ocr_version": "PP-OCRv6",
+            "text_detection_model_name": "PP-OCRv6_medium_det",
+            "text_recognition_model_name": "PP-OCRv6_medium_rec",
+            "use_doc_orientation_classify": False,
+            "use_doc_unwarping": False,
+            "use_textline_orientation": False,
+        },
+    ]
+
+
+def get_ocr_engine(start_index: int | None = None):
+    global OCR_ENGINE, OCR_ENGINE_MODEL
     if OCR_ENGINE is not None:
         return OCR_ENGINE
 
@@ -928,20 +1139,53 @@ def get_ocr_engine():
                 f"or use API Vision mode. Import error: {exc}"
             ) from exc
 
-        try:
-            paddle.set_device("gpu:0")
-            device = "gpu:0"
-        except Exception:
+        runtime = read_local_runtime()
+        if runtime.get("profile") == "gpu":
+            try:
+                paddle.set_device("gpu:0")
+                device = "gpu:0"
+            except Exception as exc:
+                raise RuntimeError(
+                    "Local runtime is set to GPU, but Paddle could not select gpu:0. "
+                    "Repair GPU setup or reinstall Local Pipeline with CPU profile. "
+                    f"Details: {exc}"
+                ) from exc
+        else:
+            try:
+                paddle.set_device("cpu")
+            except Exception:
+                pass
             device = "cpu"
 
-        OCR_ENGINE = PaddleOCR(
-            lang="en",
-            device=device,
-            use_doc_orientation_classify=False,
-            use_doc_unwarping=False,
-            use_textline_orientation=False,
-        )
-        return OCR_ENGINE
+        accuracy_first_options = ocr_engine_candidates(device)
+        last_error = None
+        for options in accuracy_first_options:
+            try:
+                model_label = options.get("ocr_version", "PaddleOCR default")
+                set_extraction_status(
+                    "ocr_model_init",
+                    f"Initializing {model_label}. First run may download OCR model files and can take several minutes.",
+                )
+                OCR_ENGINE = PaddleOCR(**options)
+                OCR_ENGINE_MODEL = {
+                    "ocr_version": options.get("ocr_version", "default"),
+                    "text_detection_model_name": options.get("text_detection_model_name", "default"),
+                    "text_recognition_model_name": options.get("text_recognition_model_name", "default"),
+                    "device": device,
+                    "orientation_classify": options.get("use_doc_orientation_classify", False),
+                    "doc_unwarping": options.get("use_doc_unwarping", False),
+                    "textline_orientation": options.get("use_textline_orientation", False),
+                }
+                return OCR_ENGINE
+            except TypeError as exc:
+                # Older PaddleOCR installs may not support v3 model-name kwargs.
+                last_error = exc
+                continue
+            except Exception as exc:
+                last_error = exc
+                continue
+
+        raise RuntimeError(f"Could not initialize PaddleOCR accuracy-first engine: {last_error}")
     finally:
         importlib.util.find_spec = real_find_spec
 
@@ -968,6 +1212,7 @@ def resize_images_for_local(image_paths: list[Path], max_side: int = 1900) -> li
 
     resized_paths = []
     for path in image_paths:
+        set_extraction_status("resize", f"Resizing {path.name} for OCR.")
         try:
             with Image.open(path) as img:
                 img = img.convert("RGB")
@@ -986,14 +1231,28 @@ def resize_images_for_local(image_paths: list[Path], max_side: int = 1900) -> li
 
 
 def run_paddle_ocr(image_paths: list[Path]) -> str:
+    runtime = read_local_runtime()
+    if runtime.get("profile") == "external":
+        return run_external_paddle_ocr(image_paths, runtime.get("python", ""))
+
+    set_extraction_status("ocr_model_load", "Loading PaddleOCR engine and OCR models.")
     ocr = get_ocr_engine()
     ocr_info = ""
     for idx, path in enumerate(image_paths):
+        label = OCR_ENGINE_MODEL.get("ocr_version", "default")
+        set_extraction_status(
+            "ocr",
+            f"Running {label} OCR on image {idx + 1} of {len(image_paths)}: {path.name}",
+        )
         ocr_info = ocr_info + "\n" + f"Page {idx}" + "*" * 50 + "\n"
         try:
             result = ocr.predict(str(path))
         except Exception as exc:
-            raise RuntimeError(f"PaddleOCR failed on {path.name}: {exc}") from exc
+            raise RuntimeError(
+                "PaddleOCR PP-OCRv6 failed during prediction. This points to the installed "
+                "PaddleOCR/PaddlePaddle runtime, not the product image. Repair the local "
+                f"Paddle environment instead of downloading more OCR models. Details: {exc}"
+            ) from exc
         for page in result:
             data = page.json if hasattr(page, "json") else page.to_json()
             if isinstance(data, str):
@@ -1001,6 +1260,87 @@ def run_paddle_ocr(image_paths: list[Path]) -> str:
             res = data.get("res", data)
             for text in res.get("rec_texts", []):
                 ocr_info = ocr_info + str(text) + "\n"
+    return ocr_info
+
+
+def run_external_paddle_ocr(image_paths: list[Path], python_exe: str) -> str:
+    if not python_exe or not Path(python_exe).exists():
+        raise RuntimeError("External Python OCR runtime is selected, but the configured python.exe was not found.")
+
+    set_extraction_status("ocr_external", f"Running PaddleOCR in external Python: {python_exe}")
+    output_path = image_paths[0].parent / "external_ocr_result.json"
+    script = r"""
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+real_find_spec = importlib.util.find_spec
+def find_spec_without_torch(name, *args, **kwargs):
+    if name == "torch" or name.startswith("torch."):
+        return None
+    return real_find_spec(name, *args, **kwargs)
+importlib.util.find_spec = find_spec_without_torch
+
+import paddle
+from paddleocr import PaddleOCR
+
+out = Path(sys.argv[1])
+image_paths = [Path(p) for p in sys.argv[2:]]
+paddle.set_device("gpu:0")
+ocr = PaddleOCR(
+    lang="en",
+    ocr_version="PP-OCRv6",
+    text_detection_model_name="PP-OCRv6_medium_det",
+    text_recognition_model_name="PP-OCRv6_medium_rec",
+    use_doc_orientation_classify=False,
+    use_doc_unwarping=False,
+    use_textline_orientation=False,
+)
+
+pages = []
+for idx, path in enumerate(image_paths):
+    page_texts = []
+    result = ocr.predict(str(path))
+    for page in result:
+        data = page.json if hasattr(page, "json") else page.to_json()
+        if isinstance(data, str):
+            data = json.loads(data)
+        res = data.get("res", data)
+        page_texts.extend(str(text) for text in res.get("rec_texts", []))
+    pages.append({"index": idx, "name": path.name, "texts": page_texts})
+
+out.write_text(json.dumps({"ok": True, "pages": pages}, ensure_ascii=False), encoding="utf-8")
+"""
+    command = [python_exe, "-c", script, str(output_path), *[str(path) for path in image_paths]]
+    proc = subprocess.run(
+        command,
+        cwd=str(APP_DIR),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=900,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"External PaddleOCR failed with exit code {proc.returncode}: {proc.stdout[-4000:]}")
+    if not output_path.exists():
+        raise RuntimeError(f"External PaddleOCR did not write result JSON. Output: {proc.stdout[-4000:]}")
+    payload = json.loads(output_path.read_text(encoding="utf-8"))
+    ocr_info = ""
+    for page in payload.get("pages", []):
+        ocr_info += "\n" + f"Page {page.get('index', 0)}" + "*" * 50 + "\n"
+        for text in page.get("texts", []):
+            ocr_info += str(text) + "\n"
+    global OCR_ENGINE_MODEL
+    OCR_ENGINE_MODEL = {
+        "ocr_version": "PP-OCRv6",
+        "text_detection_model_name": "PP-OCRv6_medium_det",
+        "text_recognition_model_name": "PP-OCRv6_medium_rec",
+        "device": "gpu:0",
+        "runtime": "external-python",
+        "python": python_exe,
+    }
     return ocr_info
 
 
@@ -1013,6 +1353,7 @@ def run_barcode_reader(image_paths: list[Path]) -> str:
 
     candidates = []
     for path in image_paths:
+        set_extraction_status("barcode_scan", f"Scanning barcode in {path.name}.")
         try:
             decoded = decode(Image.open(path))
         except Exception:
@@ -1049,11 +1390,13 @@ def call_local_pipeline(
     if not ocr_text.strip():
         raise RuntimeError("PaddleOCR ran but returned no text for the selected images.")
     barcode = barcode or run_barcode_reader(image_paths)
+    set_extraction_status("ollama_parse", "Sending OCR text to Ollama/local parser model.")
     content = local_pipeline_content(ocr_text, barcode)
     raw, meta = call_ollama_text(content, settings, LOCAL_PIPELINE_PROMPT)
     meta["provider"] = "local-pipeline"
     meta["ocr_text"] = ocr_text
     meta["barcode"] = barcode
+    meta["ocr_model"] = OCR_ENGINE_MODEL
     return raw, meta
 
 
@@ -1134,17 +1477,33 @@ def call_gemini(product: dict, settings: dict) -> tuple[str, dict]:
     candidates = result.get("candidates", [])
     parts = candidates[0].get("content", {}).get("parts", []) if candidates else []
     text = "".join(part.get("text", "") for part in parts)
-    return text, {"provider": "gemini", "model": model, "attempts": attempt}
+    return text, {
+        "provider": "gemini",
+        "model": model,
+        "attempts": attempt,
+        "usage_metadata": result.get("usageMetadata", {}),
+    }
 
 
 def run_provider(provider: str, product: dict, settings: dict) -> dict:
     start = time.perf_counter()
+    product_id = product.get("id", "")
+    set_extraction_status("start", "Preparing product images.", product_id=product_id, mode=provider)
     image_paths = write_temp_images(product)
+    set_extraction_status("temp_images", f"Wrote {len(image_paths)} temporary image(s).", product_id=product_id, mode=provider)
+    set_extraction_status("barcode_scan", "Starting local barcode scanner.", product_id=product_id, mode=provider)
     scanner_barcode = run_barcode_reader(image_paths)
     try:
         if provider == "local":
+            set_extraction_status(
+                "local_pipeline",
+                "Starting Local Pipeline: resize -> PaddleOCR -> Ollama parser.",
+                product_id=product_id,
+                mode=provider,
+            )
             raw, meta = call_local_pipeline(product, settings, image_paths, scanner_barcode)
         elif provider == "api":
+            set_extraction_status("api_call", "Calling Gemini API Vision.", product_id=product_id, mode=provider)
             raw, meta = call_gemini(product, settings)
         else:
             raise RuntimeError(f"Unknown provider: {provider}")
@@ -1154,6 +1513,7 @@ def run_provider(provider: str, product: dict, settings: dict) -> dict:
 
     meta["barcode"] = scanner_barcode
 
+    set_extraction_status("parse_json", "Parsing and normalizing model JSON output.", product_id=product_id, mode=provider)
     parsed = parse_jsonish(raw)
     record = normalize_record(parsed)
     model_barcode = record["BARCODE"]
@@ -1171,13 +1531,25 @@ def run_provider(provider: str, product: dict, settings: dict) -> dict:
         "record": record,
         "raw": raw,
         "ocr_text": meta.get("ocr_text", ""),
+        "ocr_model": meta.get("ocr_model", {}),
         "decoded_barcode": meta.get("barcode", ""),
         "barcode_validation": barcode_validation,
         "api_attempts": meta.get("attempts", 1),
+        "usage_metadata": meta.get("usage_metadata", {}),
+        "cost_estimate": gemini_cost_estimate(meta.get("usage_metadata", {}), meta.get("attempts", 1))
+        if meta["provider"] == "gemini"
+        else local_cost_estimate(),
     }
     if parsed is None:
         preview = raw.replace("\n", " ")[:240]
         result["error"] = f"Model returned invalid JSON. Preview: {preview}"
+    set_extraction_status(
+        "complete",
+        f"Finished {product_id or 'product'} in {result['latency_s']}s.",
+        running=False,
+        product_id=product_id,
+        mode=provider,
+    )
     return result
 
 
@@ -1194,6 +1566,13 @@ def extract_product(product: dict, settings: dict) -> dict:
         detail = str(exc)
         if isinstance(exc, urllib.error.HTTPError):
             detail = exc.read().decode("utf-8", errors="replace")
+        set_extraction_status(
+            "failed",
+            detail,
+            running=False,
+            product_id=product.get("id", ""),
+            mode=mode,
+        )
         record = normalize_record(None)
         return {
             "ok": False,
@@ -1210,7 +1589,16 @@ def extract_product(product: dict, settings: dict) -> dict:
 
 def csv_from_results(results: list[dict]) -> str:
     buf = io.StringIO()
-    fields = ["product_id", "source", "model", "confidence", "latency_s"] + SCHEMA_KEYS
+    fields = [
+        "product_id",
+        "source",
+        "model",
+        "confidence",
+        "latency_s",
+        "estimated_cost_usd",
+        "input_tokens",
+        "output_tokens",
+    ] + SCHEMA_KEYS
     writer = csv.DictWriter(buf, fieldnames=fields)
     writer.writeheader()
     for result in results:
@@ -1221,6 +1609,9 @@ def csv_from_results(results: list[dict]) -> str:
             "model": result.get("model", ""),
             "confidence": result.get("confidence", ""),
             "latency_s": result.get("latency_s", ""),
+            "estimated_cost_usd": result.get("cost_estimate", {}).get("usd", ""),
+            "input_tokens": result.get("cost_estimate", {}).get("input_tokens", ""),
+            "output_tokens": result.get("cost_estimate", {}).get("output_tokens", ""),
         }
         row.update(record)
         if row.get("BARCODE"):
@@ -1253,6 +1644,16 @@ class AppHandler(BaseHTTPRequestHandler):
         if path == "/phone.js":
             self.serve_file(PUBLIC_DIR / "phone.js", "application/javascript; charset=utf-8")
             return
+        if path.startswith("/assets/"):
+            asset_path = (PUBLIC_DIR / path.lstrip("/")).resolve()
+            try:
+                asset_path.relative_to(PUBLIC_DIR.resolve())
+            except ValueError:
+                json_response(self, 404, {"error": "Not found"})
+                return
+            content_type = mimetypes.guess_type(asset_path.name)[0] or "application/octet-stream"
+            self.serve_file(asset_path, content_type)
+            return
         if path == "/api/health":
             init_db()
             json_response(
@@ -1284,6 +1685,9 @@ class AppHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/local-status":
             json_response(self, 200, local_pipeline_status())
+            return
+        if path == "/api/extraction-status":
+            json_response(self, 200, dict(EXTRACTION_STATUS))
             return
         if path == "/api/phone-qr":
             bytes_response(self, 200, qr_png(get_phone_url()), "image/png")
@@ -1372,7 +1776,9 @@ class AppHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/setup-local":
-            json_response(self, 200, start_local_setup())
+            profile = str(payload.get("profile") or "cpu").lower()
+            external_python = str(payload.get("externalPython") or "")
+            json_response(self, 200, start_local_setup(profile, external_python))
             return
 
         if path == "/api/start-secure-phone":
@@ -1400,6 +1806,40 @@ class AppHandler(BaseHTTPRequestHandler):
         if path == "/api/clear-records":
             count = clear_records()
             json_response(self, 200, {"ok": True, "deleted": count})
+            return
+
+        if path == "/api/update-record":
+            try:
+                record_id = int(payload.get("id") or 0)
+            except (TypeError, ValueError):
+                record_id = 0
+            if record_id <= 0:
+                json_response(self, 400, {"error": "Saved IMDB record id is required."})
+                return
+            try:
+                record = update_record(record_id, payload.get("record", {}))
+            except KeyError as exc:
+                json_response(self, 404, {"error": str(exc)})
+                return
+            except ValueError as exc:
+                json_response(self, 409, {"error": str(exc)})
+                return
+            json_response(self, 200, {"ok": True, "record": record})
+            return
+
+        if path == "/api/delete-record":
+            try:
+                record_id = int(payload.get("id") or 0)
+            except (TypeError, ValueError):
+                record_id = 0
+            if record_id <= 0:
+                json_response(self, 400, {"error": "Saved IMDB record id is required."})
+                return
+            deleted = delete_record(record_id)
+            if not deleted:
+                json_response(self, 404, {"error": "Saved IMDB record not found."})
+                return
+            json_response(self, 200, {"ok": True, "deleted": 1})
             return
 
         if path == "/api/export-csv":
@@ -1445,7 +1885,8 @@ class PhoneGatewayHandler(AppHandler):
     PUBLIC_GET_PATHS = {"/phone", "/phone.css", "/phone.js", "/api/health"}
 
     def do_GET(self) -> None:
-        if urlparse(self.path).path not in self.PUBLIC_GET_PATHS:
+        path = urlparse(self.path).path
+        if path not in self.PUBLIC_GET_PATHS and not path.startswith("/assets/"):
             json_response(self, 404, {"error": "Not found"})
             return
         super().do_GET()

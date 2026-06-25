@@ -4,13 +4,15 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>GDSS Product Extractor</title>
+    <link rel="icon" href="/assets/gdss-logo.ico" />
+    <link rel="apple-touch-icon" href="/assets/gdss-logo-192.png" />
     <link rel="stylesheet" href="/app.css" />
   </head>
   <body>
     <div class="app-shell">
       <aside class="sidebar">
         <div class="brand">
-          <div class="brand-mark">G</div>
+          <img class="brand-mark" src="/assets/gdss-logo.png" alt="GDSS Product Extractor logo" />
           <div>
             <h1>GDSS Extractor</h1>
             <p>Upload images, extract fields, review, export</p>
@@ -80,10 +82,26 @@
               <strong id="localReadyTitle">Checking local pipeline...</strong>
               <span id="localReadyBadge" class="badge warn">Checking</span>
             </div>
+            <small id="localRuntimeLabel">Runtime: checking...</small>
             <ul id="localCheckList"></ul>
+            <label>
+              Paddle runtime
+              <select id="localPaddleProfile">
+                <option value="cpu">CPU - portable default</option>
+                <option value="gpu">GPU - NVIDIA/CUDA machines only</option>
+                <option value="external">Use existing Python with working Paddle</option>
+              </select>
+            </label>
+            <label>
+              Existing Python path
+            <input id="externalPythonPath" placeholder="C:\Users\...\Python313\python.exe" />
+            </label>
             <button id="installLocalButton">Install Local Pipeline</button>
             <button id="refreshLocalButton">Refresh Status</button>
-            <pre id="localSetupLog" hidden></pre>
+            <details class="local-log-panel" id="localSetupLogPanel" hidden>
+              <summary>Show setup log</summary>
+              <pre id="localSetupLog"></pre>
+            </details>
           </section>
           <label>
             Ollama host
@@ -144,6 +162,17 @@
               <span class="method-title">Local Pipeline</span>
               <span class="method-desc">Cheaper</span>
             </button>
+          </div>
+        </section>
+
+        <section class="cost-band" id="costBand">
+          <div>
+            <strong>Price costing estimate</strong>
+            <span id="costSummary">API Vision uses Gemini 2.5 Flash-Lite pricing. Load products to estimate batch cost.</span>
+          </div>
+          <div class="cost-metrics">
+            <span><strong id="estimatedCost">$0.0000</strong> planned</span>
+            <span><strong id="actualCost">$0.0000</strong> actual run</span>
           </div>
         </section>
 
@@ -230,7 +259,11 @@
                   <h3 id="detailTitle">Review Result</h3>
                   <p id="detailMeta">Edit fields below before exporting.</p>
                 </div>
-                <button id="retryApiButton">Retry Product</button>
+                <div class="detail-actions">
+                  <button id="saveRecordButton" hidden>Save Changes</button>
+                  <button id="deleteDetailButton" class="danger">Delete</button>
+                  <button id="retryApiButton">Retry Product</button>
+                </div>
               </div>
               <div class="thumb-row" id="thumbRow"></div>
               <div class="barcode-box" id="barcodeBox" hidden></div>

@@ -9,12 +9,10 @@ $AppDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $AppDir
 
 function Find-Python {
-    $candidates = @(
-        "$env:LOCALAPPDATA\Programs\Python\Python313\python.exe",
-        "$env:LOCALAPPDATA\Programs\Python\Python312\python.exe",
-        "$env:LOCALAPPDATA\Programs\Python\Python311\python.exe",
-        "$env:LOCALAPPDATA\Programs\Python\Python310\python.exe"
-    )
+    param([string[]]$Versions = @("Python313", "Python312", "Python311", "Python310"))
+    $candidates = foreach ($version in $Versions) {
+        "$env:LOCALAPPDATA\Programs\Python\$version\python.exe"
+    }
     foreach ($candidate in $candidates) {
         if (Test-Path $candidate) { return $candidate }
     }
@@ -23,6 +21,66 @@ function Find-Python {
     $py = Get-Command py -ErrorAction SilentlyContinue
     if ($py) { return "py" }
     return $null
+}
+
+function Get-Python-Version {
+    param([string]$PythonExe)
+    if ($PythonExe -eq "py") { return "" }
+    try {
+        $version = & $PythonExe -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')"
+        if ($LASTEXITCODE -eq 0) { return $version.Trim() }
+    } catch {}
+    return ""
+}
+
+function Write-JsonNoBom {
+    param(
+        [string]$Path,
+        [object]$Data
+    )
+    $json = $Data | ConvertTo-Json
+    $encoding = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($Path, $json, $encoding)
+}
+
+function New-DesktopShortcut {
+    try {
+        $desktop = [Environment]::GetFolderPath("Desktop")
+        if (-not $desktop) {
+            Write-Host "Desktop folder was not found; skipping desktop shortcut." -ForegroundColor Yellow
+            return
+        }
+        $shortcutPath = Join-Path $desktop "GDSS Product Extractor.lnk"
+        $runScript = Join-Path $AppDir "run_windows.ps1"
+        $iconPath = Join-Path $AppDir "public\assets\gdss-logo.ico"
+        $shell = New-Object -ComObject WScript.Shell
+        $shortcut = $shell.CreateShortcut($shortcutPath)
+        $shortcut.TargetPath = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+        $shortcut.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$runScript`""
+        $shortcut.WorkingDirectory = $AppDir
+        if (Test-Path $iconPath) {
+            $shortcut.IconLocation = "$iconPath,0"
+        } else {
+            $shortcut.IconLocation = "$(Join-Path $env:SystemRoot 'System32\imageres.dll'),15"
+        }
+        $shortcut.Description = "Launch GDSS Product Extractor"
+        $shortcut.Save()
+        Write-Host "Desktop shortcut created: $shortcutPath" -ForegroundColor Green
+    } catch {
+        Write-Host "Could not create desktop shortcut: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
+}
+
+function Reset-Venv {
+    $venv = Join-Path $AppDir ".venv"
+    if (Test-Path $venv) {
+        $resolved = (Resolve-Path $venv).Path
+        if ($resolved -ne (Join-Path $AppDir ".venv")) {
+            throw "Refusing to remove unexpected virtual environment path: $resolved"
+        }
+        Write-Host "Removing existing .venv so the selected runtime can be installed cleanly..." -ForegroundColor Yellow
+        Remove-Item -LiteralPath $resolved -Recurse -Force
+    }
 }
 
 function Find-Winget {
@@ -112,20 +170,51 @@ Write-Host ""
 $Choice = Read-Host "Choose setup option [1/2]"
 if ($Choice -ne "2") {
     $InstallLocal = $false
+    $LocalProfile = "cpu"
     Write-Host "Selected: API Vision only." -ForegroundColor Green
 } else {
     $InstallLocal = $true
     Write-Host "Selected: Full setup." -ForegroundColor Yellow
+    Write-Host ""
+    Write-Host "Local Pipeline Paddle runtime:" -ForegroundColor Cyan
+    Write-Host "1. CPU Paddle (portable default for most computers)"
+    Write-Host "2. GPU Paddle (use only on NVIDIA/CUDA machines where Paddle GPU works)"
+    $LocalChoice = Read-Host "Choose Paddle runtime [1/2]"
+    if ($LocalChoice -eq "2") {
+        $LocalProfile = "gpu"
+        Write-Host "Selected: GPU Paddle runtime." -ForegroundColor Yellow
+    } else {
+        $LocalProfile = "cpu"
+        Write-Host "Selected: CPU Paddle runtime." -ForegroundColor Green
+    }
 }
 
-$Python = Find-Python
+$PythonVersions = if ($InstallLocal -and $LocalProfile -eq "gpu") { @("Python312", "Python311", "Python310") } else { @("Python313", "Python312", "Python311", "Python310") }
+$Python = Find-Python -Versions $PythonVersions
 if (-not $Python) {
     Write-Host "Python was not found." -ForegroundColor Red
-    Write-Host "Install Python 3.10+ from https://www.python.org/downloads/ and run setup_all.ps1 again."
+    if ($InstallLocal -and $LocalProfile -eq "gpu") {
+        Write-Host "GPU Paddle needs Python 3.10, 3.11, or 3.12. Install Python 3.12 from https://www.python.org/downloads/ and run setup_all.bat again."
+    } else {
+        Write-Host "Install Python 3.10+ from https://www.python.org/downloads/ and run setup_all.ps1 again."
+    }
     exit 1
 }
 
 Write-Host "Using Python: $Python" -ForegroundColor Green
+$BaseVersion = Get-Python-Version $Python
+if ($InstallLocal -and $LocalProfile -eq "gpu" -and $BaseVersion -notin @("3.10", "3.11", "3.12")) {
+    Write-Host "GPU Paddle does not support Python $BaseVersion. Install Python 3.12 and run setup_all.bat again." -ForegroundColor Red
+    exit 1
+}
+
+if (Test-Path (Join-Path $AppDir ".venv\Scripts\python.exe")) {
+    $CurrentVenvPython = Join-Path $AppDir ".venv\Scripts\python.exe"
+    $CurrentVersion = Get-Python-Version $CurrentVenvPython
+    if ($InstallLocal -and $LocalProfile -eq "gpu" -and $CurrentVersion -notin @("3.10", "3.11", "3.12")) {
+        Reset-Venv
+    }
+}
 
 if (-not (Test-Path ".venv")) {
     Write-Host "Creating local virtual environment..." -ForegroundColor Cyan
@@ -167,6 +256,7 @@ if ($LASTEXITCODE -eq 0) {
 if ($LASTEXITCODE -ne 0) { throw "Server validation failed with exit code $LASTEXITCODE" }
 
 if (-not $InstallLocal) {
+    New-DesktopShortcut
     Write-Host ""
     Write-Host "Skipping Local Pipeline dependencies." -ForegroundColor Green
     Write-Host "You can run setup_all.bat again later and choose option 2."
@@ -177,9 +267,14 @@ if (-not $InstallLocal) {
     exit 0
 }
 
-Write-Host "Installing Local Pipeline dependencies..." -ForegroundColor Cyan
-& $VenvPython -m pip install -r requirements-local.txt
+Write-Host "Installing Local Pipeline dependencies ($LocalProfile)..." -ForegroundColor Cyan
+Write-Host "Removing conflicting Paddle runtimes..." -ForegroundColor Cyan
+& $VenvPython -m pip uninstall -y paddlepaddle paddlepaddle-gpu
+if ($LASTEXITCODE -ne 0) { Write-Host "Paddle uninstall reported a warning; continuing." -ForegroundColor Yellow }
+$LocalRequirements = if ($LocalProfile -eq "gpu") { "requirements-local-gpu.txt" } else { "requirements-local.txt" }
+& $VenvPython -m pip install -r $LocalRequirements
 if ($LASTEXITCODE -ne 0) { throw "Local Pipeline dependency installation failed with exit code $LASTEXITCODE" }
+Write-JsonNoBom -Path (Join-Path $AppDir "local_runtime.json") -Data @{ profile = $LocalProfile }
 
 Write-Host ""
 Write-Host "Checking Ollama..." -ForegroundColor Cyan
@@ -224,6 +319,7 @@ if (Test-Path $Modelfile) {
 
 Write-Host ""
 Write-Host "Setup complete." -ForegroundColor Green
+New-DesktopShortcut
 Write-Host "HTTPS live camera: $(if ($SecurePhoneReady) { 'ready' } else { 'needs setup_secure_phone.bat' })"
 Write-Host "Run the app with: run_windows.bat" -ForegroundColor Cyan
 Write-Host ""

@@ -19,6 +19,18 @@ const modeCopy = {
   local: "Local Pipeline runs PaddleOCR and barcode detection, then asks Ollama to parse OCR text.",
 };
 
+const geminiPricing = {
+  model: "gemini-2.5-flash-lite",
+  inputPer1M: 0.10,
+  outputPer1M: 0.40,
+  source: "https://ai.google.dev/gemini-api/docs/pricing",
+};
+
+const roughCostAssumptions = {
+  inputTokensPerImage: 1300,
+  outputTokensPerProduct: 256,
+};
+
 let state = {
   mode: "api",
   products: [],
@@ -29,7 +41,11 @@ let state = {
   phoneIds: new Set(),
   localReady: false,
   barcodeFix: null,
+  localStatus: null,
 };
+
+let extractionStatusTimer = null;
+let localSetupStatusTimer = null;
 
 const $ = (id) => document.getElementById(id);
 
@@ -312,6 +328,84 @@ function validateBarcode(value) {
   };
 }
 
+function formatUsd(value, precision = 6) {
+  const amount = Number(value || 0);
+  if (amount >= 0.01) return `$${amount.toFixed(4)}`;
+  return `$${amount.toFixed(precision)}`;
+}
+
+function estimateApiRunCost(products = state.products) {
+  const imageCount = products.reduce((sum, product) => {
+    const selected = selectedImagesFromAll(product.allImages || product.images || []);
+    return sum + selected.length;
+  }, 0);
+  const inputTokens = imageCount * roughCostAssumptions.inputTokensPerImage;
+  const outputTokens = products.length * Number($("numPredict").value || roughCostAssumptions.outputTokensPerProduct);
+  return (inputTokens * geminiPricing.inputPer1M + outputTokens * geminiPricing.outputPer1M) / 1_000_000;
+}
+
+function actualRunCost() {
+  return state.results.reduce((sum, result) => sum + Number(result.cost_estimate?.usd || 0), 0);
+}
+
+function renderCosting() {
+  const planned = state.mode === "api" && state.tableMode !== "saved"
+    ? estimateApiRunCost()
+    : 0;
+  const actual = actualRunCost();
+  $("estimatedCost").textContent = formatUsd(planned);
+  $("actualCost").textContent = formatUsd(actual);
+
+  if (state.mode === "local") {
+    $("costSummary").textContent = "Local Pipeline has no external API token charge. It still uses local electricity/hardware and setup time.";
+    return;
+  }
+  if (state.tableMode === "saved") {
+    $("costSummary").textContent = "Saved records show historical data; new API cost is only estimated for queued products.";
+    return;
+  }
+  const imageCount = state.products.reduce((sum, product) => {
+    const selected = selectedImagesFromAll(product.allImages || product.images || []);
+    return sum + selected.length;
+  }, 0);
+  $("costSummary").textContent = `Rough pre-run estimate for ${state.products.length} product(s), ${imageCount} selected image(s). Actual run cost uses Gemini usageMetadata when returned. Rates: $${geminiPricing.inputPer1M}/1M input, $${geminiPricing.outputPer1M}/1M output.`;
+}
+
+function stopExtractionStatusPolling() {
+  if (extractionStatusTimer) {
+    clearInterval(extractionStatusTimer);
+    extractionStatusTimer = null;
+  }
+}
+
+function startLocalSetupPolling() {
+  if (localSetupStatusTimer) clearInterval(localSetupStatusTimer);
+  localSetupStatusTimer = setInterval(async () => {
+    await loadLocalStatus();
+    if (!document.getElementById("localReadyTitle").textContent.includes("Installing")) {
+      clearInterval(localSetupStatusTimer);
+      localSetupStatusTimer = null;
+    }
+  }, 2500);
+}
+
+function startExtractionStatusPolling() {
+  stopExtractionStatusPolling();
+  extractionStatusTimer = setInterval(async () => {
+    try {
+      const response = await fetch("/api/extraction-status");
+      const status = await response.json();
+      if (!state.running) return;
+      const product = status.product_id ? `${status.product_id}: ` : "";
+      const stage = status.stage ? `[${status.stage}] ` : "";
+      $("exportMessage").hidden = false;
+      $("exportMessage").textContent = `${product}${stage}${status.detail || "Working..."}`;
+    } catch {
+      // Progress polling is helpful, not required for extraction to complete.
+    }
+  }, 1000);
+}
+
 function render() {
   if (state.tableMode === "saved") {
     $("summaryText").textContent = `${state.results.length} saved IMDB record(s) displayed.`;
@@ -336,6 +430,7 @@ function render() {
   $("exportButton").disabled = !state.results.some((r) => r.ok);
   $("saveDbButton").disabled = !state.results.some((r) => r.ok);
 
+  renderCosting();
   renderGrouping();
   renderRows();
   renderDetail();
@@ -431,6 +526,8 @@ function renderRows() {
     `;
     const actionCell = document.createElement("td");
     actionCell.className = "row-action-cell";
+    const actions = document.createElement("div");
+    actions.className = "row-actions";
     if (result.error) {
       const retry = document.createElement("button");
       retry.className = "row-retry-button";
@@ -441,13 +538,72 @@ function renderRows() {
         state.selectedIndex = index;
         runExtraction(index, retryModeForResult(result));
       });
-      actionCell.appendChild(retry);
-    } else {
-      actionCell.textContent = "—";
+      actions.appendChild(retry);
     }
+    actionCell.textContent = "";
+    const remove = document.createElement("button");
+    remove.className = "row-delete-button";
+    remove.textContent = state.tableMode === "saved" ? "Delete" : "Remove";
+    remove.disabled = state.running;
+    remove.addEventListener("click", (event) => {
+      event.stopPropagation();
+      if (state.tableMode === "saved") {
+        deleteSavedRecord(index);
+      } else {
+        removeQueueProduct(index);
+      }
+    });
+    actions.appendChild(remove);
+    actionCell.appendChild(actions);
     tr.appendChild(actionCell);
     body.appendChild(tr);
   });
+}
+
+function removeQueueProduct(index) {
+  const product = state.products[index];
+  if (!product || state.running) return;
+  const confirmed = window.confirm(`Remove ${product.id} from the extraction queue?`);
+  if (!confirmed) return;
+  state.products.splice(index, 1);
+  state.results.splice(index, 1);
+  state.products = state.products.map((item, itemIndex) => ({
+    ...item,
+    id: `P${String(itemIndex + 1).padStart(3, "0")}`,
+  }));
+  state.results = state.results.map((result, itemIndex) => ({
+    ...result,
+    product_id: state.products[itemIndex]?.id || result.product_id,
+  }));
+  state.selectedIndex = state.results.length ? Math.min(index, state.results.length - 1) : null;
+  $("exportMessage").hidden = false;
+  $("exportMessage").textContent = `Removed ${product.id} from the queue.`;
+  render();
+}
+
+async function deleteSavedRecord(index) {
+  const result = state.results[index];
+  const recordId = result?.db_id;
+  if (!recordId) return;
+  const label = result.record?.ITEM_NAME || result.record?.BARCODE || `record ${recordId}`;
+  const confirmed = window.confirm(`Delete saved IMDB product "${label}"?`);
+  if (!confirmed) return;
+  const response = await fetch("/api/delete-record", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id: recordId }),
+  });
+  const payload = await response.json();
+  if (!response.ok || !payload.ok) {
+    $("exportMessage").hidden = false;
+    $("exportMessage").textContent = payload.error || "Could not delete saved IMDB record.";
+    return;
+  }
+  state.results.splice(index, 1);
+  state.selectedIndex = state.results.length ? Math.min(index, state.results.length - 1) : null;
+  $("exportMessage").hidden = false;
+  $("exportMessage").textContent = `Deleted saved IMDB record ${recordId}.`;
+  render();
 }
 
 function retryModeForResult(result) {
@@ -483,9 +639,15 @@ function renderDetail() {
   $("detailTitle").textContent = result.product_id;
   const attempts = Number(result.api_attempts || 0);
   const attemptText = attempts > 1 ? ` | ${attempts} API attempts` : "";
-  $("detailMeta").textContent = `${product.images.length || 0} selected of ${product.originalCount || 0} images | ${result.source || "pending"} | ${result.latency_s || 0}s${attemptText}`;
+  const costText = result.cost_estimate ? ` | cost ${formatUsd(result.cost_estimate.usd)}` : "";
+  $("detailMeta").textContent = `${product.images.length || 0} selected of ${product.originalCount || 0} images | ${result.source || "pending"} | ${result.latency_s || 0}s${attemptText}${costText}`;
+  $("retryApiButton").hidden = state.tableMode === "saved";
   $("retryApiButton").disabled = state.running || !state.products[index];
   $("retryApiButton").textContent = result.error ? "Retry Failed Product" : "Retry Product";
+  $("saveRecordButton").hidden = state.tableMode !== "saved";
+  $("saveRecordButton").disabled = state.running || !result.db_id;
+  $("deleteDetailButton").disabled = state.running;
+  $("deleteDetailButton").textContent = state.tableMode === "saved" ? "Delete Record" : "Remove Product";
 
   const thumbs = $("thumbRow");
   thumbs.innerHTML = "";
@@ -693,8 +855,18 @@ function statusText(result) {
 function detailText(result) {
   const parts = [];
   if (result.error) parts.push(`ERROR:\n${result.error}`);
+  if (result.cost_estimate) {
+    const cost = result.cost_estimate;
+    parts.push(`COST ESTIMATE:\n${formatUsd(cost.usd)} (${cost.input_tokens || 0} input tokens, ${cost.output_tokens || 0} output tokens)\n${cost.basis || ""}`);
+  }
+  if (result.ocr_model && Object.keys(result.ocr_model).length) {
+    parts.push(`OCR MODEL:\n${JSON.stringify(result.ocr_model, null, 2)}`);
+  }
   if (result.decoded_barcode) parts.push(`DECODED BARCODE:\n${result.decoded_barcode}`);
   if (result.api_attempts > 1) parts.push(`API ATTEMPTS:\n${result.api_attempts}`);
+  if (result.usage_metadata && Object.keys(result.usage_metadata).length) {
+    parts.push(`API USAGE METADATA:\n${JSON.stringify(result.usage_metadata, null, 2)}`);
+  }
   if (result.ocr_text) parts.push(`OCR TEXT:\n${result.ocr_text}`);
   if (result.raw) parts.push(`RAW MODEL OUTPUT:\n${result.raw}`);
   if (!parts.length && result.ok === false) parts.push("No result yet, or the run failed before producing output.");
@@ -725,6 +897,9 @@ async function runExtraction(onlyIndex = null, forcedMode = null) {
   }
   $("groupingPanel").open = false;
   state.running = true;
+  $("exportMessage").hidden = false;
+  $("exportMessage").textContent = "Starting extraction...";
+  startExtractionStatusPolling();
   render();
 
   const indexes = onlyIndex === null ? state.products.map((_, i) => i) : [onlyIndex];
@@ -784,6 +959,9 @@ async function runExtraction(onlyIndex = null, forcedMode = null) {
   await Promise.all(Array.from({ length: concurrency }, () => worker()));
 
   state.running = false;
+  stopExtractionStatusPolling();
+  $("exportMessage").hidden = false;
+  $("exportMessage").textContent = "Extraction finished. Review results, fix any issues, then save or export.";
   render();
 }
 
@@ -840,6 +1018,34 @@ async function saveToDb() {
   $("exportMessage").textContent = `Saved to IMDB: ${payload.inserted || 0} new, ${payload.updated || 0} duplicate update(s).`;
 }
 
+async function saveCurrentSavedRecord() {
+  if (state.tableMode !== "saved" || state.selectedIndex === null) return;
+  const result = state.results[state.selectedIndex];
+  if (!result?.db_id) return;
+  const response = await fetch("/api/update-record", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id: result.db_id, record: result.record }),
+  });
+  const payload = await response.json();
+  if (!response.ok || !payload.ok) {
+    $("exportMessage").hidden = false;
+    $("exportMessage").textContent = payload.error || "Could not save IMDB changes.";
+    return;
+  }
+  const record = payload.record;
+  state.results[state.selectedIndex] = {
+    ...result,
+    product_id: `DB-${record.id}`,
+    db_id: record.id,
+    record: Object.fromEntries(schemaKeys.map((key) => [key, record[key] || ""])),
+    barcode_validation: { ...validateBarcode(record.BARCODE || ""), source: "saved-imdb", conflict: false },
+  };
+  $("exportMessage").hidden = false;
+  $("exportMessage").textContent = `Saved changes to IMDB record ${record.id}.`;
+  render();
+}
+
 async function searchDb() {
   const q = encodeURIComponent($("searchInput").value.trim());
   const response = await fetch(`/api/records?q=${q}`);
@@ -853,6 +1059,7 @@ async function searchDb() {
     confidence: Number(record.confidence || 0),
     latency_s: record.latency_s || "",
     ok: true,
+    db_id: record.id,
     record: Object.fromEntries(schemaKeys.map((key) => [key, record[key] || ""])),
     image_names: String(record.image_names || "").split("|").filter(Boolean),
     raw: "",
@@ -990,26 +1197,68 @@ async function saveApiKey() {
 }
 
 async function loadLocalStatus() {
+  const refreshButton = $("refreshLocalButton");
+  const oldRefreshText = refreshButton?.textContent || "Refresh Status";
+  if (refreshButton) {
+    refreshButton.disabled = true;
+    refreshButton.textContent = "Checking...";
+  }
   try {
     const response = await fetch("/api/local-status");
+    if (!response.ok) throw new Error(`Status check failed: HTTP ${response.status}`);
     const payload = await response.json();
     renderLocalStatus(payload);
-  } catch {
-    renderLocalStatus({ ready: false, checks: {}, logTail: "Could not check local status." });
+  } catch (error) {
+    renderLocalStatus({
+      ready: false,
+      checks: {},
+      logTail: error?.message || "Could not check local status.",
+    });
+  } finally {
+    if (refreshButton) {
+      refreshButton.disabled = false;
+      refreshButton.textContent = oldRefreshText;
+    }
   }
 }
 
 function renderLocalStatus(status) {
-  state.localReady = Boolean(status.ready);
+  state.localStatus = status;
+  const profileSelect = $("localPaddleProfile");
+  if (status.runtime?.profile && !profileSelect.dataset.userTouched) {
+    profileSelect.value = status.runtime.profile;
+  }
+  if (status.runtime?.python) $("externalPythonPath").value = status.runtime.python;
+  if (!$("externalPythonPath").value) {
+    $("externalPythonPath").value = "C:\\Users\\Papa Offei\\AppData\\Local\\Programs\\Python\\Python313\\python.exe";
+  }
+  const selectedProfile = profileSelect.value;
+  const savedProfile = status.runtime?.profile || "cpu";
+  const selectedExternalPython = $("externalPythonPath").value.trim();
+  const savedExternalPython = status.runtime?.python || "";
+  const selectedRuntimeIsSaved = selectedProfile === savedProfile
+    && (selectedProfile !== "external" || selectedExternalPython === savedExternalPython);
+  state.localReady = Boolean(status.ready) && selectedRuntimeIsSaved;
   const panel = $("localReadiness");
   panel.classList.toggle("ready", state.localReady);
   $("localReadyTitle").textContent = status.running
     ? "Installing Local Pipeline..."
     : state.localReady
       ? "Local Pipeline Ready"
+      : status.ready && !selectedRuntimeIsSaved
+        ? "Apply Selected Runtime"
       : "Local Pipeline Locked";
-  $("localReadyBadge").textContent = status.running ? "Installing" : state.localReady ? "Ready" : "Missing";
+  $("localReadyBadge").textContent = status.running ? "Installing" : state.localReady ? "Ready" : status.ready && !selectedRuntimeIsSaved ? "Needs install" : "Missing";
   $("localReadyBadge").className = `badge ${state.localReady ? "good" : "warn"}`;
+  const runtime = status.runtime || {};
+  const runtimeText = runtime.profile === "external"
+    ? `Runtime: external GPU Python (${runtime.python || "not configured"})`
+    : runtime.profile === "gpu"
+      ? "Runtime: app venv GPU"
+      : "Runtime: app venv CPU";
+  $("localRuntimeLabel").textContent = selectedRuntimeIsSaved
+    ? runtimeText
+    : `${runtimeText} | selected ${selectedProfile} is not active yet. Click Install Local Pipeline.`;
 
   const labels = {
     paddleocr: "PaddleOCR",
@@ -1027,21 +1276,29 @@ function renderLocalStatus(status) {
     .join("");
 
   $("installLocalButton").disabled = Boolean(status.running);
-  $("localSetupLog").hidden = !status.logTail;
+  $("localSetupLogPanel").hidden = !status.logTail;
   $("localSetupLog").textContent = status.logTail || "";
 }
 
 async function installLocalPipeline() {
   $("localSettings").open = true;
+  const profile = $("localPaddleProfile").value;
+  const externalPython = $("externalPythonPath").value.trim();
+  if (profile === "external" && !externalPython) {
+    $("exportMessage").hidden = false;
+    $("exportMessage").textContent = "Paste the existing Python path that already runs PaddleOCR.";
+    return;
+  }
   const response = await fetch("/api/setup-local", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({}),
+    body: JSON.stringify({ profile, externalPython }),
   });
   const payload = await response.json();
   $("exportMessage").hidden = false;
   $("exportMessage").textContent = payload.message || "Local setup started.";
   await loadLocalStatus();
+  startLocalSetupPolling();
 }
 
 function setupEvents() {
@@ -1068,6 +1325,15 @@ function setupEvents() {
   $("clearDbButton").addEventListener("click", clearDb);
   $("searchButton").addEventListener("click", searchDb);
   $("viewAllButton").addEventListener("click", viewAllDb);
+  $("saveRecordButton").addEventListener("click", saveCurrentSavedRecord);
+  $("deleteDetailButton").addEventListener("click", () => {
+    if (state.selectedIndex === null) return;
+    if (state.tableMode === "saved") {
+      deleteSavedRecord(state.selectedIndex);
+    } else {
+      removeQueueProduct(state.selectedIndex);
+    }
+  });
   $("barcodeFixClose").addEventListener("click", closeBarcodeFix);
   $("barcodeFixCancel").addEventListener("click", closeBarcodeFix);
   $("barcodeImagePrevious").addEventListener("click", () => moveBarcodeFixImage(-1));
@@ -1115,6 +1381,14 @@ function setupEvents() {
   $("batchConcurrency").addEventListener("change", () => {
     const value = Math.max(1, Math.min(4, Number($("batchConcurrency").value || 2)));
     $("batchConcurrency").value = value;
+  });
+  $("numPredict").addEventListener("change", render);
+  $("localPaddleProfile").addEventListener("change", () => {
+    $("localPaddleProfile").dataset.userTouched = "1";
+    if (state.localStatus) renderLocalStatus(state.localStatus);
+  });
+  $("externalPythonPath").addEventListener("input", () => {
+    if (state.localStatus) renderLocalStatus(state.localStatus);
   });
 
   const dropZone = $("dropZone");

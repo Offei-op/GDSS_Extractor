@@ -39,6 +39,11 @@ The setup script asks which mode to install:
 2. API Vision + Local Pipeline
    Larger install. Adds PaddleOCR/PaddlePaddle, Ollama check/install,
    and creates `mymodel` if `models\Modelfile` exists.
+
+When installing the Local Pipeline, choose the Paddle runtime for that computer:
+
+- CPU Paddle: portable default for most computers.
+- GPU Paddle: use only on NVIDIA/CUDA machines where Paddle GPU is known to work.
 ```
 
 Approximate size:
@@ -79,6 +84,10 @@ Local mode needs:
 - pyzbar and zbar runtime
 - Ollama
 - `mymodel` parser model
+
+From the app, open **Local Settings**, choose **CPU** or **GPU** under Paddle runtime,
+then click **Install Local Pipeline**. The setup log is shown in the browser, so you do not
+need to run PowerShell manually for local repairs.
 
 The packaged model files live in:
 

@@ -5,6 +5,8 @@ First-time setup:
 2. Choose setup option:
    - 1 = API Vision only, smaller download
    - 2 = API Vision + Local Pipeline, larger download/model setup
+     - CPU Paddle = portable default
+     - GPU Paddle = NVIDIA/CUDA machines only
 3. Wait for setup to finish
 4. Double-click run_windows.bat
 5. The app opens automatically in your browser
@@ -19,6 +21,8 @@ Local Pipeline mode:
 - Requires PaddleOCR, barcode runtime, Ollama, and the packaged parser model.
 - Put your GGUF and Modelfile in the models folder.
 - setup_all.bat will create mymodel if models\Modelfile exists.
+- You can also repair/install Local Pipeline from the app:
+  Local Settings -> choose CPU/GPU Paddle runtime -> Install Local Pipeline.
 
 Phone capture:
 - Keep phone and computer on the same Wi-Fi.
