@@ -6,7 +6,7 @@ Set-Location $AppDir
 $env:GDSS_HOST = "0.0.0.0"
 $env:GDSS_PORT = "8765"
 $AppUrl = "http://127.0.0.1:$env:GDSS_PORT"
-$ExpectedVersion = "2026.06.25.6"
+$ExpectedVersion = "2026.06.26.1"
 
 $Python = $null
 if (Test-Path (Join-Path $AppDir ".venv\Scripts\python.exe")) {

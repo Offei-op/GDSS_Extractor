@@ -32,7 +32,7 @@ CONFIG_PATH = APP_DIR / "config.json"
 LOCAL_RUNTIME_PATH = APP_DIR / "local_runtime.json"
 PHONE_INBOX: list[dict] = []
 GEMINI_MODEL = "gemini-2.5-flash-lite"
-APP_VERSION = "2026.06.25.6"
+APP_VERSION = "2026.06.26.1"
 GEMINI_FLASH_LITE_PRICING = {
     "currency": "USD",
     "model": GEMINI_MODEL,

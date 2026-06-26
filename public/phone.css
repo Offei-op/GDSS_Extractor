@@ -56,6 +56,7 @@ p {
 
 .capture-card,
 .preview-card,
+.upload-progress-card,
 .live-card {
   display: grid;
   gap: 12px;
@@ -163,6 +164,48 @@ button {
 
 .send-button:disabled {
   opacity: 0.45;
+}
+
+.upload-progress-card {
+  padding: 12px;
+}
+
+.upload-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  color: #344054;
+  font-size: 13px;
+}
+
+.upload-progress-head span {
+  color: var(--accent);
+  font-weight: 800;
+}
+
+progress {
+  width: 100%;
+  height: 14px;
+  overflow: hidden;
+  border: 0;
+  border-radius: 999px;
+  background: #e5e7eb;
+}
+
+progress::-webkit-progress-bar {
+  border-radius: 999px;
+  background: #e5e7eb;
+}
+
+progress::-webkit-progress-value {
+  border-radius: 999px;
+  background: var(--accent);
+}
+
+progress::-moz-progress-bar {
+  border-radius: 999px;
+  background: var(--accent);
 }
 
 .preview-head {

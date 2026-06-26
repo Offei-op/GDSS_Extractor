@@ -57,6 +57,13 @@
       </section>
 
       <button id="sendButton" class="send-button" disabled>Send Product to System</button>
+      <section class="upload-progress-card" id="uploadProgressCard" hidden>
+        <div class="upload-progress-head">
+          <strong id="uploadProgressLabel">Preparing upload...</strong>
+          <span id="uploadProgressPercent">0%</span>
+        </div>
+        <progress id="uploadProgressBar" value="0" max="100"></progress>
+      </section>
       <p id="statusText" class="status"></p>
     </main>
     <script src="/phone.js"></script>
